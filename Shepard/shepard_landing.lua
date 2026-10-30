@@ -1,8 +1,7 @@
+local PAD = require("pad")
+
 local CONFIG = {
-    nav = {
-        TARGET = { x = -3242, y = 64, z = 9091 },  -- pad centre
-        DECK_ALT = 11.3,  -- rocket centre height above the pad, tune from the REST CHECK log line
-    },
+    nav = { TARGET = PAD.TARGET, DECK_ALT = PAD.DECK_ALT },  -- edit pad.lua, tune DECK_ALT from the REST CHECK log line
     pose = { UP_AXIS = "+Y", FORWARD_AXIS = "+Z", RIGHT_AXIS = "+X" },
     sign = { STEER_RIGHT = 1, STEER_FWD = -1 },
     attitude = {
@@ -18,27 +17,27 @@ local CONFIG = {
     },
     rcs = {
         KP = 3.5,
-        KD = 7.0,
-        KI = 0.6,
-        I_LIMIT = 2.0,
+        KD = 9.0,
+        KI = 0.25,
+        I_LIMIT = 1.5,
         LEAD = 0.3,
-        GS_MIN = 0.7,
+        GS_MIN = 1.0,
         GS_MAX = 1.6,
         LIMIT = 10,
         SLEW_RATE = 10,
-        DEADZONE = 0.12,
-        LAND_KP_MULT = 1.7,
-        LAND_KD_MULT = 1.3,
-        LAND_KI_MULT = 1.5,
-        LAND_LEVEL_ALT = 40,  -- below this in landing, no lean command, hold level
+        DEADZONE = 0.03,
+        LAND_KP_MULT = 2.5,
+        LAND_KD_MULT = 1.5,
+        LAND_KI_MULT = 1.2,
+        LAND_LEVEL_ALT = 40,  -- below this the horizontal speed target fades to zero
     },
     guidance = {
         GRAVITY = 11,
         STABILIZE_ALT = 600,
         LANDING_BURN_ALT = 40,
         LANDING_BURN_MAX_DECEL = 7.3,
-        LANDING_BURN_MARGIN = 1.8,
-        LANDING_DECEL = 5.8,
+        LANDING_BURN_MARGIN = 1.3,
+        LANDING_DECEL = 6.3,
         ENTRY_ALT = 1500,
         ENTRY_VS = 60,
         ENTRY_DECEL = 5.8,
@@ -54,24 +53,26 @@ local CONFIG = {
         TOUCH_SINK_MAX = 1.5,
         TOUCHDOWN_ALT = 8,
         MAX_SAFE_VH = 30,
-        VEL_KP = 1.0,
-        NAV_A_EFF = 0.7,
+        VEL_KP = 0.6,
+        CROSS_LIM = 0.12,
+        NAV_A_EFF = 1.0,
         NAV_A_TGO = 1.5,
         TGO_TAIL = 1.5,
         NAV_CAP_FLOOR = 1.5,
-        NAV_KP = 2.0,
+        NAV_KP = 1.3,
         NAV_LEAN_MAX = 8,
-        NAV_VMAX = 14,
-        NAV_LAG = 2.0,
+        NAV_VMAX = 18,
+        NAV_LAG = 4.0,
         NAV_MIN_ALT = 6,
         NAV_MAX_TILT = 16,
-        NAV_DEADZONE_DIST = 4,
+        NAV_DEADZONE_DIST = 1.5,
         NAV_LOW_ALT = 25,
         NAV_LOW_LEAN_MAX = 4,
-        LAND_LEAN_MAX = 0.10,
-        TOUCH_BRAKE_GAIN = 0.03,
-        TOUCH_BRAKE_MAX = 6,
-        STEER_VS = 25,
+        LAND_LEAN_MAX = 0.18,
+        TOUCH_BRAKE_GAIN = 0.08,
+        PRED_LEAD = 0.4,
+        TOUCH_BRAKE_MAX = 7,
+        STEER_VS = 45,
         STEER_MIN_DIST = 30,
         STEER_RESERVE_ALT = 60,
         LEAN_RAMP_TIME = 0.3,
@@ -83,12 +84,14 @@ local CONFIG = {
         HOVER_TRIM_KI = 0.25,
         VS_KP = 1.2,
         ALT_KP = 0.08,
-        CEILING = 6000,
+        CEILING = 8000,
         MIN = 0, MAX = 15,
         SMOOTH = 0.5,
         FLOOR_ABOVE_GROUND = 3,
         COAST = 1.5,
         COAST_TILT_BUMP = 2.5,
+        IGNITE = 1.5,  -- engines stay fully off until the profile asks for this level
+        RUN_MIN = 1.0,  -- after ignition never drop below this, no on/off cycling
     },
     legs = {
         LEGS_ALT = 105,
@@ -349,7 +352,7 @@ local prevAngRateNow = 0
 
 -- kept in one table to stay under the 60 upvalue limit
 local ST = {
-    entryBurn = false, entryDone = false,
+    entryBurn = false, entryDone = false, ignited = false,
     antiHoverT = 0, contactTimer = 0, poseSettleTimer = 0,
     iRight = 0, iFwd = 0,
     wRateX = 0, wRateZ = 0,
@@ -404,21 +407,13 @@ local function controlThrust(vs, tiltCos, alt, tilt, yawRateAbs)
 
     if phase == "DESCENT" then
         local gScale = GH.g(alt) / 11
-        if ST.entryBurn then
+        if vs > 1 and not ST.entryBurn then
+            level, reason = 0, "ascent-coast"  -- capsule is still right above
+        elseif ST.entryBurn then
             level = clamp(GH.hover(alt) * (1 + G.ENTRY_DECEL / math.max(GH.g(alt), 1)) / cosT, T.HOVER, T.MAX)
             reason = ("entry-brake vs=%.1f"):format(vs)
-        elseif steerWanted(alt, vs) then
-            level, reason = steerThrust(alt, vs, tiltCos)
-        elseif vs < -G.DESCENT_MAX_VS then
-            local overspeed = -vs - G.DESCENT_MAX_VS
-            level = clamp(T.HOVER + T.VS_KP * overspeed, T.HOVER, T.MAX)
-            reason = ("descent-speed-brake(over=%.1f)"):format(overspeed)
-        elseif tilt > A.TILT_SAFE_START then
-            level = T.COAST_TILT_BUMP * gScale * (vs > 0 and 0.2 or 1)
-            reason = ("descent-tilt-safety(tilt=%.1f>%.1f)"):format(tilt, A.TILT_SAFE_START)
         else
-            level = T.COAST * gScale * (vs > 0 and 0.2 or 1)
-            reason = "descent-freefall"
+            level, reason = steerThrust(alt, vs, tiltCos)
         end
     else
         local altN = math.max(alt, 0)
@@ -427,8 +422,8 @@ local function controlThrust(vs, tiltCos, alt, tilt, yawRateAbs)
         local mustBrake = altN <= suicideAlt
 
         local desVS = clamp(-altN * T.ALT_KP * 2, -G.MAX_DESCENT_VS, -0.3)
-        if mustBrake or phase ~= "APPROACH" then
-            desVS = landingDesVS(altN)
+        do
+            desVS = math.max(landingDesVS(altN), -G.STEER_VS)
             if phase == "TOUCHDOWN" and altN > G.TOUCH_CUT_ALT + 2 then
                 -- keep sinking so it cannot hover near the deck
                 local sink = clamp(G.TOUCH_VS + G.TOUCH_SINK_RAMP * phaseTimer, G.TOUCH_VS, G.TOUCH_SINK_MAX)
@@ -453,6 +448,7 @@ local function controlThrust(vs, tiltCos, alt, tilt, yawRateAbs)
             local ff = 0
             if desVS < -(G.TOUCH_VS + 0.3) then
                 local fade = clamp((altN - G.TOUCH_CUT_ALT) / G.FF_FADE_ALT, 0, 1)
+                fade = fade * clamp((desVS + G.STEER_VS) / 3, 0, 1)  -- no brake feed-forward while cruising at the cap
                 ff = fade * G.LANDING_DECEL * T.MAX / (G.LANDING_BURN_MAX_DECEL + 11)
             end
             level = clamp((hov + ff) / cosT + T.VS_KP * verr, T.MIN, T.MAX)
@@ -462,18 +458,6 @@ local function controlThrust(vs, tiltCos, alt, tilt, yawRateAbs)
                 level = math.min(level, hov * 0.75)
                 reason = reason .. "+noclimb"
             end
-        elseif steerWanted(altN, vs) then
-            level, reason = steerThrust(altN, vs, tiltCos)
-        elseif speed > G.DESCENT_MAX_VS then
-            local overspeed = speed - G.DESCENT_MAX_VS
-            level = clamp(T.HOVER + T.VS_KP * overspeed, T.HOVER, T.MAX)
-            reason = ("profile-brake over=%.1f desVS=%.1f"):format(overspeed, desVS)
-        elseif tilt > A.TILT_AUTH then
-            level = T.COAST_TILT_BUMP
-            reason = ("tilt-auth tilt=%.1f"):format(tilt)
-        else
-            level = T.COAST
-            reason = ("freefall desVS=%.1f"):format(desVS)
         end
 
         -- tumbling high up, no hard burn unless the speed has to be shed
@@ -502,6 +486,13 @@ local function controlThrust(vs, tiltCos, alt, tilt, yawRateAbs)
         end
     end
 
+    if phase ~= "DESCENT" then ST.ignited = true end
+    if not ST.ignited then
+        if level >= T.IGNITE and reason ~= "ascent-coast" then ST.ignited = true
+        else level = 0; smoothedThrust = 0 end
+    end
+    if ST.ignited then level = math.max(level, T.RUN_MIN) end
+
     if forceCeilingCut then
         level = T.MIN
         reason = reason .. "+ceiling-cut"
@@ -521,7 +512,9 @@ local function controlThrust(vs, tiltCos, alt, tilt, yawRateAbs)
             minThrust = T.FLOOR_ABOVE_GROUND * 0.5
         end
     end
+    if ST.ignited and not forceCeilingCut then minThrust = math.max(minThrust, T.RUN_MIN) end
     local out = clamp(smoothedThrust, minThrust, T.MAX)
+    if not ST.ignited then out = 0 end
     if tilt > A.TILT_FADE_END and alt > 30 then
         out = math.min(out, T.HOVER * 0.8)
     end
@@ -633,7 +626,8 @@ local function update()
     if not att then
         neutralRCS()
         smoothedThrust = smoothedThrust + (C.thrust.HOVER - smoothedThrust) * C.thrust.SMOOTH
-        setThrottle(clamp(smoothedThrust, C.thrust.FLOOR_ABOVE_GROUND, C.thrust.MAX))
+        if poseSettled then setThrottle(clamp(smoothedThrust, C.thrust.FLOOR_ABOVE_GROUND, C.thrust.MAX))
+        else smoothedThrust = 0; setThrottle(0) end
         dbg.note = "no-pose"
         return
     end
@@ -655,7 +649,7 @@ local function update()
             end
         end
         if not poseSettled then
-            neutralRCS(); setThrottle(C.thrust.HOVER); dbg.note = "waiting-pose"; return
+            neutralRCS(); setThrottle(0); dbg.note = "waiting-pose"; return
         end
     end
 
@@ -788,11 +782,11 @@ local function update()
     -- navigation: pick a horizontal speed toward the pad and lean to track it
     local lx, lz = 0, 0
     local thrRatio = clamp(smoothedThrust / C.thrust.HOVER, 0, 1.8)
-    local pvx = (vel and vel.x or 0) + 1.2 * G.GRAVITY * thrRatio * att.up.x
-    local pvz = (vel and vel.z or 0) + 1.2 * G.GRAVITY * thrRatio * att.up.z
+    local pvx = (vel and vel.x or 0) + G.PRED_LEAD * G.GRAVITY * thrRatio * att.up.x
+    local pvz = (vel and vel.z or 0) + G.PRED_LEAD * G.GRAVITY * thrRatio * att.up.z
     -- in descent lean only once thrust is up, later phases lean early so the tilt is ready
     local navPhase = phase ~= "TOUCHDOWN" and alt > G.NAV_MIN_ALT
-        and (phase ~= "DESCENT" or smoothedThrust >= C.thrust.HOVER * 0.6)
+        and (phase ~= "DESCENT" or (ST.ignited and smoothedThrust >= GH.hover(alt) * 0.6))
     if navPhase and tgtBear and tgtDist > G.NAV_DEADZONE_DIST then
         local thrScale = clamp(C.thrust.HOVER / math.max(smoothedThrust, C.thrust.HOVER), 0.4, 1)
         local dx, dz = dirOf(tgtBear)
@@ -825,7 +819,9 @@ local function update()
             ST.navMode = navTag
             logLine(("NAV %s dist=%.0f vAlong=%.1f vDes=%.1f lean=%.1f alt=%.0f"):format(navTag, tgtDist, vAlong, vDes, leanDeg, alt))
         end
-        local cmag = clamp(-G.VEL_KP * thrScale * vCross / G.GRAVITY, -0.16, 0.16)
+        -- crosstrack damping on the measured velocity; the predicted one contains the lean itself and fed it back inverted
+        local vCrossMeas = vel and (vel.x*px + vel.z*pz) or vCross
+        local cmag = clamp(-G.VEL_KP * thrScale * vCrossMeas / G.GRAVITY, -G.CROSS_LIM, G.CROSS_LIM)
         lx, lz = lx + px*cmag, lz + pz*cmag
     end
 
@@ -848,19 +844,24 @@ local function update()
     -- near the pad or when tilted no navigation lean, only kill horizontal speed
     local nearPad = tgtDist and tgtDist > 0 and tgtDist < G.NAV_DEADZONE_DIST
     local tiltOk = att.tiltDeg <= G.NAV_MAX_TILT
-    if nearPad or phase == "TOUCHDOWN" or not tiltOk then
+    local navFade = clamp((G.NAV_MAX_TILT + 4 - att.tiltDeg) / 4, 0, 1)  -- smooth, a hard cut made a relay oscillation
+    if nearPad or phase == "TOUCHDOWN" then
         lx, lz = 0, 0
+    else
+        lx, lz = lx * navFade, lz * navFade
     end
-    if vel and (phase == "TOUCHDOWN" or nearPad) and tiltOk then
+    local landingPh = phase == "LANDING" or phase == "TOUCHDOWN"
+    if vel and (phase == "TOUCHDOWN" or nearPad or (landingPh and alt < C.rcs.LAND_LEVEL_ALT)) and tiltOk then
         local tx, tz = 0, 0
         if tgtBear and tgtDist > 1.5 then
             local bx, bz = dirOf(tgtBear)
-            local sp = math.min(0.2 * tgtDist, 1.5)
+            local fade = landingPh and clamp((alt - 15) / (C.rcs.LAND_LEVEL_ALT - 15), 0, 1) or 1
+            local sp = math.min(0.25 * tgtDist, 2.5) * fade
             tx, tz = bx * sp, bz * sp
         end
-        local ex, ez = tx - pvx, tz - pvz
+        local ex, ez = tx - vel.x, tz - vel.z
         local em = len2(ex, ez)
-        if em > 0.8 then
+        if em > 0.2 then
             local m = clamp(G.TOUCH_BRAKE_GAIN * em, 0, math.sin(math.rad(G.TOUCH_BRAKE_MAX)))
             lx, lz = ex / em * m, ez / em * m
         end
@@ -869,8 +870,6 @@ local function update()
     if phase == "LANDING" or phase == "TOUCHDOWN" then
         local lm = len2(lx, lz)
         if lm > G.LAND_LEAN_MAX then lx, lz = lx * G.LAND_LEAN_MAX / lm, lz * G.LAND_LEAN_MAX / lm end
-        -- last stretch, touch down level
-        if alt < C.rcs.LAND_LEVEL_ALT then lx, lz = 0, 0 end
     end
 
     -- slew limit on the commanded lean
