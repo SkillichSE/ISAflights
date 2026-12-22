@@ -1,4 +1,5 @@
 -- Starship landing autopilot: catch on the tower arms (TARGET from calib.lua, CONFIG pad as fallback)
+local MODE = "arms"
 local CONFIG = {
   TARGET = { x = -3279, y = 69, z = 6378 },
   DECK_ALT = 24.8,   -- feet are this far BELOW the pose origin along body-up; alt = height of the feet above TARGET.y
@@ -64,7 +65,7 @@ local CONFIG = {
   GROUND_ALT = 15, GROUND_CAP_G = 1.05, TRIM_GROUND = 0.2,
   ROLL_MAX_ARMS = 4,
   ARMS_ON = true, ARMS_CLOSE = 15, ARMS_OPEN = 0, ARMS_PULSE_T = 0.3,
-  CLAMP_ALT = 0.5, CLAMP_ARM_ALT = 20, CLAMP_ARM_XZ = 10,  CLAMP_START_XZ = 3.5, CLAMP_START_V = 2.5, CLAMP_START_TILT = 10, CLAMP_T = 9, CLAMP_LEAD = 8,
+  CLAMP_ALT = 0.5, CLAMP_ARM_ALT = 34, CLAMP_ARM_XZ = 12, CLAMP_ARM_V = 4,  CLAMP_START_XZ = 3.5, CLAMP_START_V = 2.5, CLAMP_START_TILT = 10, CLAMP_T = 9, CLAMP_LEAD = 8,
   FLAPS_ON = true, FLAPS_LEVEL = 15,
   FLAPS_ALT = 120,
   FLAPS_PULSE = true,
@@ -91,34 +92,41 @@ local CONFIG = {
   ENTRY_ALT_END = 5,
   -- FAST ENTRY: vertical = stopping curve to the glide-line floor (sqrt profile), not a fixed 5 m/s crawl
   ENTRY_VS = 30,        -- hard cap of descent speed during entry
-  ENTRY_VS_IN = 5,      -- cap below ARM_TOP+8
+  ENTRY_VS_IN = 4.5,      -- cap below ARM_TOP+8
   ENTRY_AF = 2.2,       -- assumed net decel of the stop curve to floor/ground (m/s^2, real capacity ~8)
   ENTRY_KF = 1.2,       -- linear part of the curve near the floor (1/s)
   ENTRY_KG = 0.3,       -- ground cap: v <= vt + KG*alt
   ENTRY_VFF_MAX = 4,    -- feed-forward of descent along the glide line
   ENTRY_CLIMB = 0,
-  ENTRY_CREEP = 1.0,
+  ENTRY_CREEP = 2.5,
   ENTRY_AF_ARM = 2.2,
   ENTRY_GO_MARGIN = 1.5, -- aim switches from the stand-off point to the pad when alt <= ARM_BOT + this
-  ENTRY_VMAX_IN = 2.5,
+  ENTRY_VMAX_IN = 1.8,
   -- glide line alt(d) = ARM_TOP-ARM_THICK + (d-ENTRY_OFFS)*ENTRY_SLOPE
   ENTRY_SLOPE = 0.6,
   ENTRY_FAR_ALT = 70,
   ENTRY_TGK = 10,
-  ENTRY_ML = 0.15, ENTRY_ML_IN = 0.12, ENTRY_ML_ALT = 260, ENTRY_SLEW = 0.3, ENTRY_SLEW_IN = 0.4, ENTRY_AMT = 0.02, ENTRY_AERR = 0.03,
+  ENTRY_ML = 0.15, ENTRY_ML_IN = 0.07, ENTRY_ML_ALT = 260, ENTRY_SLEW = 0.3, ENTRY_SLEW_IN = 0.4, ENTRY_AMT = 0.02, ENTRY_AERR = 0.03,
   ENTRY_VMAX = 8, ENTRY_K = 0.3, ENTRY_KV = 0.8, ENTRY_K_IN = 0.3, ENTRY_KV_IN = 0.7, ENTRY_ALAG = 0.4, ENTRY_ABR = 1.2, ENTRY_LAG = 1.5, ENTRY_VDESC = 6, ENTRY_IN = 2,
-  ENTRY_GATE_ON = false, ENTRY_TOL = 3, ENTRY_GATE_ABOVE = 10, ENTRY_GATE_MIN = 0.6,
   LEAN_EFF = 1.0,
   COM_UP = 12.8, COM_K = 0.516,   -- fitted from the log: v_pod = v_com + 12.8 * pitch_rate, feet = pod + 24.8 * pitch_rate
   ENTRY_SLIDE_V = 1000,  -- no slide: at go-in the aim is the pad itself (the slide made the ship back out and hang)
   ENTRY_ABS_ABR = 0.6,   -- assumed real braking (m/s^2) for the absolute speed cap near the pad
   ENTRY_ABS_LAG = 1.5,   -- s, attitude lag lead for that cap
   ENTRY_LAT_K = 0.6, ENTRY_LAT_V = 1.2, ENTRY_LAT_OK = 0.7, ENTRY_LAT_W = 1.3,  -- lateral hold on the arms axis
-  -- go-in gate: slide under the arms only when settled at the stand-off point
-  GO_DIST = 6, GO_V = 1.5, GO_TILT = 6, GO_LAT = 1.2, GO_WAIT_MAX = 1.5, GO_PRE = 0, LOW_LEAN_ALT = 20, LOW_LEAN = 0.10,
-  SETTLE_ALT = 25, SETTLE_TOL = 1.5, SETTLE_VK = 1.0, SETTLE_MIN = 0.5,
+  LOW_LEAN_ALT = 20, LOW_LEAN = 0.10,
   ENTRY_VM_G0 = 0.8, ENTRY_VM_GK = 0.25,
   LOG = "landing_sh.log",
+  -- WAIT (land mode): do not descend faster than the horizontal distance can be covered
+  WAIT_ON = true,
+  WAIT_A = 1.6,          -- assumed horizontal accel/brake, m/s^2
+  WAIT_LAG = 2.0,        -- s, attitude response
+  WAIT_CRUISE_ALT = 100, -- cruise: altitude that must be left when we arrive
+  WAIT_CRUISE_VS = 6,    -- cruise: never ask for less descent speed than this
+  WAIT_ALT = 30,         -- burn: hover here until over the pad
+  WAIT_R = 3, WAIT_V = 1.5, -- over the pad = closer than WAIT_R and slower than WAIT_V
+  WAIT_COMMIT = 6,       -- below this altitude just land
+  WAIT_MAX = 20,         -- s of limiting in the burn, then give up and land (fuel)
 }
 local C = CONFIG
 -- simulator-tuned values override CONFIG (delete this block to revert)
@@ -159,6 +167,13 @@ if fs.exists("calib.lua") then
     end
     if tonumber(cal.ROLL_OFFSET) then C.ROLL_OFFSET = cal.ROLL_OFFSET end
   end
+end
+if MODE == "land" then
+  C.ARMS_ON = false
+  C.ARMS_DIR = nil
+  C.ENTRY_ARM_TOP = 8
+  C.ENTRY_ARM_THICK = 8
+  C.ENTRY_ALT_END = 0
 end
 print(("target %.1f %.1f %.1f (%s)"):format(C.TARGET.x, C.TARGET.y, C.TARGET.z, calibLoaded and "calib.lua" or "CONFIG, no calib.lua!"))
 local G = {
@@ -402,7 +417,14 @@ local function entryAccel(inside, kv, ux_, uz_, vm, evx, evz, aimVx, aimVz, aff,
   return (kv * (tvx - evx) - ux_ * aff) * ramp, (kv * (tvz - evz) - uz_ * aff) * ramp
 end
 
+-- time needed to get over the pad and stop (vcl > 0 = closing). Outside run() because of the locals limit.
+local function timeToPad(dist, vcl, v)
+  local t = math.max(2 * math.sqrt(dist / C.WAIT_A) - pos(vcl) / C.WAIT_A, 0) + pos(-vcl) / C.WAIT_A
+  return C.WAIT_LAG + math.max(t, v / C.WAIT_A)
+end
+
 local function run()
+  local waitT, waitLogged = 0, false
   local burn, trim, burnT0 = false, 0, 0
   local kT = C.THRUST_MULT
   local rF, rR, last = 0, 0, os.clock()
@@ -427,7 +449,6 @@ local function run()
   local bellyF, bellyR, bellyEnded = nil, nil, false
   local entryLogged, entryIn, entryGo = false, false, false
   local sfCur = nil
-  local goWait = 0
   local fMin = math.huge
   while true do
     local s = read()
@@ -470,19 +491,12 @@ local function run()
           -- same stand-off point before and after the burn: no 50 m jump of the aim at ignition
           sf = math.max(sf, C.ENTRY_OFFS + 0.5)
         elseif C.ENTRY_ON then
-          if alt <= entryAIn + C.ENTRY_GO_MARGIN + C.GO_PRE then
+          if alt <= entryAIn + C.ENTRY_GO_MARGIN then
             if not entryGo then
-              local latE = math.abs((cx - C.TARGET.x) * (-C.ARMS_DIR.z) + (cz - C.TARGET.z) * C.ARMS_DIR.x)
-              local gdx = C.TARGET.x + C.AIM_X - C.ARMS_DIR.x * (C.ENTRY_OFFS + 0.5) - cx
-              local gdz = C.TARGET.z + C.AIM_Z - C.ARMS_DIR.z * (C.ENTRY_OFFS + 0.5) - cz
-              local gd = math.sqrt(gdx * gdx + gdz * gdz)
-              goWait = goWait + dt
-              if (gd < C.GO_DIST and vcom < C.GO_V and s.tilt < C.GO_TILT and latE < C.GO_LAT) or goWait > C.GO_WAIT_MAX then
-                entryGo = true
-                log(("ENTRY go-in alt=%.1f vs=%.1f dist=%.1f lat=%.1f vc=%.1f tilt=%.1f wait=%.1f"):format(alt, vs, gd, latE, vcom, s.tilt, goWait))
-              end
+              entryGo = true
+              log(("ENTRY go-in alt=%.1f vs=%.1f tilt=%.1f vc=%.1f"):format(alt, vs, s.tilt, vcom))
             end
-          elseif alt > entryAIn + 15 then entryGo = false; goWait = 0 end
+          elseif alt > entryAIn + 15 then entryGo = false end
           if not entryGo then sf = math.max(sf, C.ENTRY_OFFS + 0.5) end
         end
         if sfCur == nil or not (burn and C.ENTRY_ON) then sfCur = sf end
@@ -601,8 +615,8 @@ local function run()
         log(("BURN alt=%.1f vs=%.1f kT=%.2f dist=%.1f"):format(alt, vs, kT, dist))
         if dist > 3 or vcom > 1.5 then log(("BURN OFF-TARGET dist=%.1f vc=%.2f tilt=%.1f"):format(dist, vcom, s.tilt)) end
       end
-      if burn and (alt <= C.CLAMP_ARM_ALT or alt + math.min(vs, 0) * C.CLAMP_LEAD < C.CLAMP_ALT) and vhor < 3 and ((tdist < C.CLAMP_START_XZ and vcom < C.CLAMP_START_V and s.tilt < C.CLAMP_START_TILT) or (alt < C.ARMS_FORCE_ALT and tdist < C.ARMS_FORCE_XZ and s.tilt < 8 and vcom < C.ARMS_FORCE_V)) then startClamp() end
-      if burn and alt <= C.CLAMP_ARM_ALT and tdist < C.CLAMP_ARM_XZ and vcom < C.CLAMP_START_V and s.tilt < C.CLAMP_START_TILT then startClamp() end
+      if burn and alt <= C.CLAMP_ARM_ALT and vhor < 3 and ((tdist < C.CLAMP_START_XZ and vcom < C.CLAMP_START_V and s.tilt < C.CLAMP_START_TILT) or (alt < C.ARMS_FORCE_ALT and tdist < C.ARMS_FORCE_XZ and s.tilt < 8 and vcom < C.ARMS_FORCE_V)) then startClamp() end
+      if burn and alt <= C.CLAMP_ARM_ALT and tdist < C.CLAMP_ARM_XZ and vcom < C.CLAMP_ARM_V and s.tilt < C.CLAMP_START_TILT then startClamp() end
       if burn and alt <= C.CUT_ALT and not (clampT0 and now - clampT0 < C.CLAMP_T and alt > -1.5) then
         log(("CUTOFF alt=%.2f vs=%.2f tilt=%.1f dist=%.2f vh=%.2f%s"):format(alt, vs, s.tilt, tdist, vhor, tdist > C.MISS_XZ and " OFF-PAD" or ""))
         return endFlight("cutoff", tdist, pA, kT)
@@ -669,14 +683,7 @@ local function run()
           -- ground cap: soft touchdown for the arms
           local altp = math.max(alt, 0)
           vtot = math.min(vtot, vt + math.min(math.sqrt(2 * C.ENTRY_AF * altp), C.ENTRY_KG * altp))
-          if alt < C.SETTLE_ALT and alt > 8 then
-            vtot = vtot * clamp(1 - (dist + C.SETTLE_VK * vcom - C.SETTLE_TOL) / C.SETTLE_TOL, C.SETTLE_MIN, 1)
-          end
           vProf = math.max(vtot - vff, 0)
-          if C.ENTRY_GATE_ON and alt < C.ENTRY_ARM_TOP + C.ENTRY_GATE_ABOVE and alt > entryAIn then
-            local twSide = C.ARMS_DIR and pos(-(dx * C.ARMS_DIR.x + dz * C.ARMS_DIR.z)) or 0
-            vProf = vProf * clamp(1 - (dist + twSide - C.ENTRY_TOL) / C.ENTRY_TOL, C.ENTRY_GATE_MIN, 1)
-          end
           if not entryLogged and alt < C.ENTRY_ARM_TOP then
             entryLogged = true
             log(("ENTRY arm-top alt=%.1f out=%.1f tdist=%.1f vs=%.1f"):format(alt, outOff, tdist, vs))
@@ -688,7 +695,21 @@ local function run()
         end
         if h >= 0 then desVS = -math.min(C.MAX_DESC, vProf + vff) elseif C.ENTRY_ON then desVS = -((alt > C.CUT_ALT + 1) and C.ENTRY_CREEP or 0.3) - vff else desVS = math.min(C.MAX_CLIMB, -0.5 * h) - vff end
         -- inside the ring at arm height: no sinking onto the arms (no climb: it limit-cycled at ARM_TOP+2)
-        if C.ENTRY_ON and alt > entryAIn + 1.5 and alt < C.ENTRY_ARM_TOP + 8 and dpad < C.ENTRY_OFFS - 9 then desVS = math.max(desVS, -0.5) end
+        if C.ENTRY_ON and C.ARMS_DIR and alt > entryAIn + 1.5 and alt < C.ENTRY_ARM_TOP + 8 and dpad < C.ENTRY_OFFS - 9 then desVS = math.max(desVS, -0.5) end
+        -- far from the pad or still sliding: slow the descent, hover at WAIT_ALT if needed
+        if C.WAIT_ON and MODE == "land" and alt > C.WAIT_COMMIT and waitT < C.WAIT_MAX
+           and (dist > C.WAIT_R or vcom > C.WAIT_V) then
+          local vcl = dist > 0.5 and (dx * rvx + dz * rvz) / dist or 0
+          local vLim = pos(alt - C.WAIT_ALT) / timeToPad(dist, vcl, vcom)
+          if -desVS > vLim then
+            desVS = -vLim
+            waitT = waitT + dt
+            if not waitLogged then
+              waitLogged = true
+              log(("WAIT start alt=%.1f dist=%.1f vc=%.2f"):format(alt, dist, vcom))
+            end
+          end
+        end
         local ev = desVS - vs
         local floorK = 1
         if ev < -C.FLOOR_EV0 and alt > C.FLOOR_RELAX_ALT then floorK = clamp(1 + (ev + C.FLOOR_EV0) * C.FLOOR_EV_K, C.FLOOR_MIN_K, 1) end
@@ -802,7 +823,7 @@ local function run()
         local ux, uz = 0, 0
         if dist > 0.5 then ux, uz = dx / dist, dz / dist end
         local vcl = nvx * ux + nvz * uz
-        local vpx, vpz = nvx - vcl * ux, nvz - vcl * uz
+        local vtot = math.sqrt(nvx * nvx + nvz * nvz)
         local aBr = C.CRUISE_LEAN * C.CRUISE_BRAKE * math.max(g, 1)
         local dEff = dist - math.max(vcl, 0) * C.CRUISE_LEAD
         local dPos = math.max(dEff - C.CRUISE_DIST_MIN, 0)
@@ -825,7 +846,11 @@ local function run()
         desF = pdF + clamp(wx * s.fx + wz * s.fz - pdF, -mx, mx)
         desR = pdR + clamp(wx * s.rx + wz * s.rz - pdR, -mx, mx)
         dF, dR = (desF - pdF) / dt, (desR - pdR) / dt
-        local ev = -C.GLIDE_VS - vs
+        local vTgt = C.GLIDE_VS
+        if C.WAIT_ON and MODE == "land" then
+          vTgt = clamp((alt - C.WAIT_CRUISE_ALT) / timeToPad(dist, vcl, vtot), C.WAIT_CRUISE_VS, C.GLIDE_VS)
+        end
+        local ev = -vTgt - vs
         aDes = clamp((g + C.GLIDE_KP * ev) / math.max(s.uy, 0.5), 0, aMax * 0.95)
         local sTilt = math.sin(math.rad(math.min(s.tilt, 90)))
         if sTilt > 0.05 then aDes = math.min(aDes, C.FLIP_AH / sTilt) end
