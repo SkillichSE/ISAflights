@@ -65,7 +65,7 @@ local CONFIG = {
   GROUND_ALT = 15, GROUND_CAP_G = 1.05, TRIM_GROUND = 0.2,
   ROLL_MAX_ARMS = 4,
   ARMS_ON = true, ARMS_CLOSE = 15, ARMS_OPEN = 0, ARMS_PULSE_T = 0.3,
-  CLAMP_ALT = 0.5, CLAMP_ARM_ALT = 34, CLAMP_ARM_XZ = 12, CLAMP_ARM_V = 4,  CLAMP_START_XZ = 3.5, CLAMP_START_V = 2.5, CLAMP_START_TILT = 10, CLAMP_T = 9, CLAMP_LEAD = 8,
+  CLAMP_ALT = 0.5, CLAMP_ARM_ALT = 34, CLAMP_ARM_XZ = 3, CLAMP_ARM_V = 2.5,  CLAMP_START_XZ = 3.5, CLAMP_START_V = 2.5, CLAMP_START_TILT = 10, CLAMP_T = 9, CLAMP_LEAD = 8,
   FLAPS_ON = true, FLAPS_LEVEL = 15,
   FLAPS_ALT = 120,
   FLAPS_PULSE = true,
@@ -81,7 +81,7 @@ local CONFIG = {
   TOWER_ON = true, TOWER = { x = -2899, z = 6248 }, TOWER_R = 14, TOWER_CLEAR_ALT = 80,
   FLIP_AH = 9,
   BELLY_ON = true, BELLY_TILT = 70, FLIP_ALT = 900, FLIP_STOP_K = 1.5, FLIP_BASE = 120, FLIP_DROP = 450, FLIP_VH = 20,
-  ARMS_MAX_XZ = 15, ARMS_FORCE_ALT = 9, ARMS_FORCE_V = 2, ARMS_FORCE_XZ = 2.5,
+  ARMS_MAX_XZ = 3.5, ARMS_FORCE_ALT = 9, ARMS_FORCE_V = 2, ARMS_FORCE_XZ = 2.5,
   EBRAKE_V = 4, EBRAKE_K = 1.3, EBRAKE_MAX = 0.2, EBRAKE_SLEW = 0.4, EBRAKE_ALT = 25, EBRAKE_MIN_DIST = 20,
   ATT_MIN_ERR = 0.03, ATT_MIN_T = 0.08, ATT_MIN_ALT = 25,
   -- SIDE ENTRY: above the arms the aim is ENTRY_OFFS m outside them, below (ARM_TOP-ARM_THICK) it slides to the pad
@@ -117,6 +117,22 @@ local CONFIG = {
   LOW_LEAN_ALT = 20, LOW_LEAN = 0.10,
   ENTRY_VM_G0 = 0.8, ENTRY_VM_GK = 0.25,
   LOG = "landing_sh.log",
+  -- ONE MANEUVER: belly fall -> one flip-and-burn that accelerates to the tower and brakes over the entry point.
+  -- FAST_ON = false returns the old flip + cruise.
+  FAST_ON = true,
+  FAST_GATE = 135,     -- hand over to the old landing burn here
+  FAST_AB = 4,        -- planned horizontal accel/brake, m/s^2
+  FAST_VMAX = 25,      -- max horizontal speed
+  FAST_TILT = 25,      -- max lean, deg
+  FAST_SLEW = 0.25,     -- lean rate, rad/s
+  FAST_KV = 1.4, FAST_KP = 0.8,
+  FAST_VS = 24,        -- descent speed at the gate
+  FAST_AV = 7,         -- planned vertical braking
+  FAST_AVMAX = 10,
+  FAST_LAG = 1.0,      -- s, time lost on tilting
+  FAST_FLIP_T = 2.0,   -- s, flip lead
+  FAST_MARGIN = 20,    -- m, bigger = flip earlier
+  FAST_TAPER = 80,     -- m above the gate where the lean starts to shrink
   -- WAIT (land mode): do not descend faster than the horizontal distance can be covered
   WAIT_ON = true,
   WAIT_A = 1.6,          -- assumed horizontal accel/brake, m/s^2
@@ -423,7 +439,59 @@ local function timeToPad(dist, vcl, v)
   return C.WAIT_LAG + math.max(t, v / C.WAIT_A)
 end
 
+-- one-maneuver guidance (outside run() because of the locals limit)
+local function fastState(s, fvx, fvz)
+  local px, pz = C.TARGET.x + C.AIM_X, C.TARGET.z + C.AIM_Z
+  if C.ARMS_DIR and C.ENTRY_ON then
+    px, pz = px - C.ARMS_DIR.x * (C.ENTRY_OFFS + 0.5), pz - C.ARMS_DIR.z * (C.ENTRY_OFFS + 0.5)
+  end
+  local dx, dz = px - (s.px + C.COM_UP * s.ux), pz - (s.pz + C.COM_UP * s.uz)
+  local d = math.sqrt(dx * dx + dz * dz)
+  local ux, uz = 0, 0
+  if d > 0.3 then ux, uz = dx / d, dz / d end
+  return d, ux, uz, s.vx + (s.vx - fvx) * C.COM_K, s.vz + (s.vz - fvz) * C.COM_K
+end
+local function fastTrigger(s, alt, vs, g, fvx, fvz)
+  local d, ux, uz, vx, vz = fastState(s, fvx, fvz)
+  local vc = vx * ux + vz * uz
+  local a, vm, L = C.FAST_AB, C.FAST_VMAX, C.FAST_FLIP_T
+  local t = d < vm * vm / a and 2 * math.sqrt(d / a) or d / vm + vm / a
+  t = pos(t - pos(vc) / a) + C.FAST_LAG
+  local pvs = vs - (g + C.DRAG_K * vs * math.abs(vs)) * L
+  local ph = alt - C.FAST_GATE + (vs + pvs) / 2 * L
+  local need = math.max((C.FAST_VS - pvs) / 2 * t, (pvs * pvs - C.FAST_VS ^ 2) / (2 * C.FAST_AV))
+  return ph <= need + C.FAST_MARGIN, d, t
+end
+-- returns the wanted lean (world x, z, radians) and the wanted thrust along body-up
+local function fastGuide(s, alt, vs, g, fvx, fvz)
+  local d, ux, uz, vx, vz = fastState(s, fvx, fvz)
+  local h = math.max(alt - C.FAST_GATE, 0)
+  local a, c = C.FAST_AB, C.FAST_AB / C.FAST_KP
+  local vc = vx * ux + vz * uz
+  local t = math.max(d < 200 and 2 * math.sqrt(d / a) or d / C.FAST_VMAX + C.FAST_VMAX / a, 1)
+  local ays = vs < -C.FAST_VS and (vs * vs - C.FAST_VS ^ 2) / (2 * math.max(h, 10)) or 0
+  local vwant = math.min(math.max(C.FAST_VS, 2 * h / t - C.FAST_VS), 90)
+  local ay = clamp(math.max(ays, (-vwant - vs) * 0.8), -6, C.FAST_AVMAX)
+  local fy = math.max(ay + g + C.DRAG_K * vs * math.abs(vs), 4)
+  local db = pos(d - pos(vc) * C.FAST_LAG * 0.5)
+  local vcmd = math.min(C.FAST_VMAX, math.sqrt(2 * a * db + c * c) - c)
+  local up = math.max(s.uy, 0.5)
+  local pvx, pvz = vx + 0.6 * g * s.ux / up, vz + 0.6 * g * s.uz / up
+  local ax, az = C.FAST_KV * (ux * vcmd - pvx), C.FAST_KV * (uz * vcmd - pvz)
+  if vcmd < C.FAST_VMAX - 0.1 and vc > 1 and vc > 0.7 * vcmd then
+    local ff = a * vcmd / (vcmd + c)
+    ax, az = ax - ux * ff, az - uz * ff
+  end
+  local m = math.sqrt(ax * ax + az * az)
+  local lean = math.min(atan2(m, fy), math.rad(C.FAST_TILT) * clamp(h / C.FAST_TAPER, 0.25, 1))
+  local wx, wz = 0, 0
+  if m > 1e-3 then wx, wz = ax / m * lean, az / m * lean end
+  -- never drop the thrust because of a wrong lean: it has to hold the vertical speed, and without thrust the gimbal cannot turn the ship back
+  return wx, wz, math.max(ax * s.ux + fy * s.uy + az * s.uz, 0.9 * fy / math.max(s.uy, 0.6), 7.5)
+end
+
 local function run()
+  local fastGo, fastDone = false, not C.FAST_ON
   local waitT, waitLogged = 0, false
   local burn, trim, burnT0 = false, 0, 0
   local kT = C.THRUST_MULT
@@ -609,7 +677,19 @@ local function run()
           stop = C.CT_END + math.max(vs * vs - vh * vh, 0) / (2 * aNet) + (-vs) * C.CT_LAG
         end
       end
-      if not burn and (cruiseDone or vs > -C.GLIDE_VS * 1.6 or alt < stop * 0.6) and alt < stop + (C.CONST_ON and 0 or C.GATE_ALT) + C.GLIDE_SLOPE * dist + C.GLIDE_NEAR * math.min(dist, C.NEAR_R) then
+      if not fastDone and not fastGo then
+        local go, fd_, ft_ = fastTrigger(s, alt, vs, g, fvx, fvz)
+        if go then
+          fastGo = true
+          log(("FAST flip alt=%.0f vs=%.1f d=%.0f t=%.1f"):format(alt, vs, fd_, ft_))
+        end
+      end
+      if fastGo and not fastDone and alt <= C.FAST_GATE then
+        fastDone, cruiseDone, glide = true, true, false
+        burn = true; burnT0 = now - C.NAV_RAMP
+        log(("BURN alt=%.1f vs=%.1f kT=%.2f dist=%.1f vc=%.2f tilt=%.1f"):format(alt, vs, kT, dist, vcom, s.tilt))
+      end
+      if fastDone and not burn and (cruiseDone or vs > -C.GLIDE_VS * 1.6 or alt < stop * 0.6) and alt < stop + (C.CONST_ON and 0 or C.GATE_ALT) + C.GLIDE_SLOPE * dist + C.GLIDE_NEAR * math.min(dist, C.NEAR_R) then
         burn = true; burnT0 = now; glide = false
         pdF, pdR = pdF * 0.45, pdR * 0.45
         log(("BURN alt=%.1f vs=%.1f kT=%.2f dist=%.1f"):format(alt, vs, kT, dist))
@@ -628,6 +708,7 @@ local function run()
       local fnl = 0
       local flipAlt = math.max(C.FLIP_ALT, stop * C.FLIP_STOP_K, C.FLIP_BASE + C.FLIP_DROP + math.min(dist / C.FLIP_VH * C.GLIDE_VS, 200))
       local belly = C.BELLY_ON and not burn and not bellyEnded and alt > flipAlt
+      if not fastDone then belly = C.BELLY_ON and not burn and not fastGo end
       if bellyF and not belly and not bellyEnded then
         bellyEnded = true
         log(("FLIP start alt=%.0f vs=%.1f dist=%.0f tilt=%.1f vc=%.1f"):format(alt, vs, dist, s.tilt, vcom))
@@ -696,6 +777,10 @@ local function run()
         if h >= 0 then desVS = -math.min(C.MAX_DESC, vProf + vff) elseif C.ENTRY_ON then desVS = -((alt > C.CUT_ALT + 1) and C.ENTRY_CREEP or 0.3) - vff else desVS = math.min(C.MAX_CLIMB, -0.5 * h) - vff end
         -- inside the ring at arm height: no sinking onto the arms (no climb: it limit-cycled at ARM_TOP+2)
         if C.ENTRY_ON and C.ARMS_DIR and alt > entryAIn + 1.5 and alt < C.ENTRY_ARM_TOP + 8 and dpad < C.ENTRY_OFFS - 9 then desVS = math.max(desVS, -0.5) end
+        -- not inside the arms yet: slow the descent so there is time to slide in
+        if C.ENTRY_ON and C.ARMS_DIR and entryGo and dpad > 2.5 then
+          desVS = math.max(desVS, -math.max(pos(alt - 8) / (dpad / 1.3 + 1), 0.3))
+        end
         -- far from the pad or still sliding: slow the descent, hover at WAIT_ALT if needed
         if C.WAIT_ON and MODE == "land" and alt > C.WAIT_COMMIT and waitT < C.WAIT_MAX
            and (dist > C.WAIT_R or vcom > C.WAIT_V) then
@@ -817,6 +902,16 @@ local function run()
           aDes = G.VEC * vec * kT
         end
         pA = aDes
+      elseif not fastDone and fastGo then
+        glide = true; cr = true
+        local wx, wz, at = fastGuide(s, alt, vs, g, fvx, fvz)
+        local mx = C.FAST_SLEW * dt
+        desF = pdF + clamp(wx * s.fx + wz * s.fz - pdF, -mx, mx)
+        desR = pdR + clamp(wx * s.rx + wz * s.rz - pdR, -mx, mx)
+        dF, dR = (desF - pdF) / dt, (desR - pdR) / dt
+        aDes = math.min(clamp(at, 0, aMax * 0.95), pA + C.A_RISE * dt)
+        vec = vecFor(aDes, kT)
+        pA = aDes
       elseif not cruiseDone and s.uy > 0.2 then
         glide = true; cr = true
         gvw = vhor
@@ -936,6 +1031,7 @@ local function run()
         end
       else iF, iR = iF * math.max(1 - 2 * dt, 0), iR * math.max(1 - 2 * dt, 0) end
       local dff = (burn and C.ENTRY_ON) and C.ENTRY_SLEW or C.DFF_MAX
+      if fastGo and not fastDone then dff = C.FAST_SLEW end
       dF, dR = clamp(dF, -dff, dff), clamp(dR, -dff, dff)
       local tF = C.KP * (desF - leanF) + C.KD * (dF - rF) + iF
       local tR = C.KP * (desR - leanR) + C.KD * (dR - rR) + iR
