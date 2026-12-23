@@ -22,7 +22,7 @@ local CONFIG = {
   CATCH_XZ = 2, CATCH_VH = 1.2, EXIT_XZ = 4, EXIT_VH = 2.5, CATCH_TILT = 3,
   CUT_ALT = 0.5, MISS_XZ = 6.5,
   THRUST_RAMP = 2.0, REST_T = 2.0, REST_VS = 0.05, REST_G = 0.95,
-  STILL_ALT = 1.5, STILL_ALT_HI = 8, STILL_VS = 0.25, STILL_T = 1.0,
+  STILL_ALT = 1.5, STILL_ALT_HI = 8, STILL_VS = 0.35, STILL_T = 1.0,
   IMPACT_ACC = 120, IMPACT_ALT = 35,
   EG_TMIN = 6, NAV_RAMP = 0.5,
   ML_BASE = 0.04, ML_MIN = 0.04, MAX_LEAN = 0.09, LEAN_SLEW = 0.10,
@@ -92,22 +92,22 @@ local CONFIG = {
   ENTRY_ALT_END = 5,
   -- FAST ENTRY: vertical = stopping curve to the glide-line floor (sqrt profile), not a fixed 5 m/s crawl
   ENTRY_VS = 30,        -- hard cap of descent speed during entry
-  ENTRY_VS_IN = 4.5,      -- cap below ARM_TOP+8
+  ENTRY_VS_IN = 5.5,      -- cap below ARM_TOP+8
   ENTRY_AF = 2.2,       -- assumed net decel of the stop curve to floor/ground (m/s^2, real capacity ~8)
   ENTRY_KF = 1.2,       -- linear part of the curve near the floor (1/s)
   ENTRY_KG = 0.3,       -- ground cap: v <= vt + KG*alt
   ENTRY_VFF_MAX = 4,    -- feed-forward of descent along the glide line
   ENTRY_CLIMB = 0,
   ENTRY_CREEP = 2.5,
-  ENTRY_AF_ARM = 2.2,
+  ENTRY_AF_ARM = 3.0,
   ENTRY_GO_MARGIN = 1.5, -- aim switches from the stand-off point to the pad when alt <= ARM_BOT + this
-  ENTRY_VMAX_IN = 1.8,
+  ENTRY_VMAX_IN = 2.2,
   -- glide line alt(d) = ARM_TOP-ARM_THICK + (d-ENTRY_OFFS)*ENTRY_SLOPE
   ENTRY_SLOPE = 0.6,
   ENTRY_FAR_ALT = 70,
   ENTRY_TGK = 10,
-  ENTRY_ML = 0.15, ENTRY_ML_IN = 0.07, ENTRY_ML_ALT = 260, ENTRY_SLEW = 0.3, ENTRY_SLEW_IN = 0.4, ENTRY_AMT = 0.02, ENTRY_AERR = 0.03,
-  ENTRY_VMAX = 8, ENTRY_K = 0.3, ENTRY_KV = 0.8, ENTRY_K_IN = 0.3, ENTRY_KV_IN = 0.7, ENTRY_ALAG = 0.4, ENTRY_ABR = 1.2, ENTRY_LAG = 1.5, ENTRY_VDESC = 6, ENTRY_IN = 2,
+  ENTRY_ML = 0.15, ENTRY_ML_IN = 0.07, ENTRY_ML_ALT = 260, ENTRY_SLEW = 0.25, ENTRY_SLEW_IN = 0.3, ENTRY_AMT = 0.02, ENTRY_AERR = 0.04,
+  ENTRY_VMAX = 8, ENTRY_K = 0.3, ENTRY_KV = 0.8, ENTRY_K_IN = 0.35, ENTRY_KV_IN = 0.7, ENTRY_ALAG = 0.4, ENTRY_ABR = 1.2, ENTRY_LAG = 1.5, ENTRY_VDESC = 6, ENTRY_IN = 2,
   LEAN_EFF = 1.0,
   COM_UP = 12.8, COM_K = 0.516,   -- fitted from the log: v_pod = v_com + 12.8 * pitch_rate, feet = pod + 24.8 * pitch_rate
   ENTRY_SLIDE_V = 1000,  -- no slide: at go-in the aim is the pad itself (the slide made the ship back out and hang)
@@ -471,7 +471,9 @@ local function fastGuide(s, alt, vs, g, fvx, fvz)
   local t = math.max(d < 200 and 2 * math.sqrt(d / a) or d / C.FAST_VMAX + C.FAST_VMAX / a, 1)
   local ays = vs < -C.FAST_VS and (vs * vs - C.FAST_VS ^ 2) / (2 * math.max(h, 10)) or 0
   local vwant = math.min(math.max(C.FAST_VS, 2 * h / t - C.FAST_VS), 90)
-  local ay = clamp(math.max(ays, (-vwant - vs) * 0.8), -6, C.FAST_AVMAX)
+  local av = (-vwant - vs) * 0.8
+  if ays > 0 then av = math.max(ays, av) end   -- ays = 0 must not block a commanded descent
+  local ay = clamp(av, -6, C.FAST_AVMAX)
   local fy = math.max(ay + g + C.DRAG_K * vs * math.abs(vs), 4)
   local db = pos(d - pos(vc) * C.FAST_LAG * 0.5)
   local vcmd = math.min(C.FAST_VMAX, math.sqrt(2 * a * db + c * c) - c)
@@ -779,7 +781,7 @@ local function run()
         if C.ENTRY_ON and C.ARMS_DIR and alt > entryAIn + 1.5 and alt < C.ENTRY_ARM_TOP + 8 and dpad < C.ENTRY_OFFS - 9 then desVS = math.max(desVS, -0.5) end
         -- not inside the arms yet: slow the descent so there is time to slide in
         if C.ENTRY_ON and C.ARMS_DIR and entryGo and dpad > 2.5 then
-          desVS = math.max(desVS, -math.max(pos(alt - 8) / (dpad / 1.3 + 1), 0.3))
+          desVS = math.max(desVS, -math.max(pos(alt - 8) / (dpad / 1.6 + 1), 0.3))
         end
         -- far from the pad or still sliding: slow the descent, hover at WAIT_ALT if needed
         if C.WAIT_ON and MODE == "land" and alt > C.WAIT_COMMIT and waitT < C.WAIT_MAX
